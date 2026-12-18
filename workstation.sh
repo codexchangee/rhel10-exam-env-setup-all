@@ -1,61 +1,29 @@
-#!/bin/bash
-set -u
+#!/usr/bin/env bash
+# Single entry point for workstation provisioning.
+# workstations.sh is responsible for running servera.sh/serverb.sh once each.
+set -Eeuo pipefail
 
-bash <<'WRAP'
-#####################################
-# CONFIG
-#####################################
-WORK_URL="https://raw.githubusercontent.com/codexchangee/rhel10-exam-env-setup-all/main/workstations.sh"
-SERVERA_URL="https://raw.githubusercontent.com/codexchangee/rhel10-exam-env-setup-all/main/servera.sh"
-SERVERB_URL="https://raw.githubusercontent.com/codexchangee/rhel10-exam-env-setup-all/main/serverb.sh"
+SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 
-HOST_A="servera"
-HOST_B="serverb"
+if [[ ${EUID:-$(id -u)} -ne 0 ]]; then
+    exec sudo -E bash "$0" "$@"
+fi
 
-TMPDIR="$(mktemp -d /tmp/runall.XXXX)"
-trap 'echo "Cleaning $TMPDIR"; rm -rf "$TMPDIR"' EXIT
+WORK_URL="${WORK_URL:-https://raw.githubusercontent.com/kartik23411/rhel10-exam-env-setup-all/main/workstations.sh}"
+TMP_DIR=$(mktemp -d /tmp/runall.XXXXXX)
+trap 'rm -rf "$TMP_DIR"' EXIT
 
-#####################################
-echo "[run-all] Downloading workstation script..."
-#####################################
-curl -fsSL "$WORK_URL" -o "$TMPDIR/work.orig" \
-  || { echo "Failed to download workstation script"; exit 1; }
+if [[ -f "$SCRIPT_DIR/workstations.sh" ]]; then
+    WORK_SCRIPT="$SCRIPT_DIR/workstations.sh"
+    echo '[workstation] Using local workstations.sh.'
+else
+    command -v curl >/dev/null 2>&1 || { echo '[workstation] ERROR: curl is required.' >&2; exit 1; }
+    WORK_SCRIPT="$TMP_DIR/workstations.sh"
+    echo "[workstation] Downloading $WORK_URL..."
+    curl -fsSL "$WORK_URL" -o "$WORK_SCRIPT"
+fi
 
-#####################################
-echo "[run-all] Neutralizing reboot and self-delete..."
-#####################################
-sed -e 's/^[[:space:]]*reboot/# reboot disabled/' \
-    -e 's/^[[:space:]]*shutdown -r.*/# shutdown disabled/' \
-    "$TMPDIR/work.orig" > "$TMPDIR/work.safe"
-
-chmod +x "$TMPDIR/work.safe"
-
-#####################################
-echo "[run-all] Running workstation script (safe)..."
-#####################################
-sudo bash "$TMPDIR/work.safe" \
-  2>&1 | tee "$TMPDIR/workstation.log" \
-  || echo "[run-all] workstation finished with non-zero status"
-
-#####################################
-echo "[run-all] Running servera script on $HOST_A..."
-#####################################
-ssh -o StrictHostKeyChecking=no root@"$HOST_A" \
-  'bash -s' < <(curl -fsSL "$SERVERA_URL") \
-  2>&1 | tee "$TMPDIR/servera.log" \
-  || echo "[run-all] servera finished with errors"
-
-#####################################
-echo "[run-all] Running serverb script on $HOST_B..."
-#####################################
-ssh -o StrictHostKeyChecking=no root@"$HOST_B" \
-  'bash -s' < <(curl -fsSL "$SERVERB_URL") \
-  2>&1 | tee "$TMPDIR/serverb.log" \
-  || echo "[run-all] serverb finished with errors"
-
-#####################################
-echo "[run-all] ALL TASKS TRIGGERED"
-#####################################
-WRAP
-
-exit 0
+bash -n "$WORK_SCRIPT"
+echo '[workstation] Starting workstation provisioning. Node scripts are run by workstations.sh only.'
+bash "$WORK_SCRIPT"
+echo '[workstation] Provisioning completed.'

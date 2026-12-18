@@ -1,134 +1,149 @@
-#!/bin/bash
+#!/usr/bin/env bash
+# Provisioning script for node1/servera.
+# Deliberate exam starting conditions are preserved:
+#   - HTTPD is configured for port 82, but SELinux port labeling is left for Q04.
+#   - /var/www/html/file1 is given user_home_t so Q04 must repair its context.
+#   - Networking is returned to DHCP so Q02 must configure the requested static IP.
+#   - bzip2 is removed so Q08 must install/use it as needed.
+#   - Q14's aslan login hook is NOT configured here; only the base ex200 command
+#     is made available regardless of GitHub availability.
+
+set -Eeuo pipefail
+
+log() { printf '[servera] %s\n' "$*"; }
+die() { printf '[servera] ERROR: %s\n' "$*" >&2; exit 1; }
+
+[[ ${EUID:-$(id -u)} -eq 0 ]] || die 'Run this script as root.'
 
 current_hostname=$(hostname)
-new_hostname="servera"
-
-if [ "$current_hostname" != "$new_hostname" ]; then
-    echo "Changing hostname from $current_hostname to $new_hostname"
+new_hostname='servera'
+if [[ "$current_hostname" != "$new_hostname" ]]; then
     hostnamectl set-hostname "$new_hostname"
-    sed -i "s/$current_hostname/$new_hostname/g" /etc/hosts
-    echo "Hostname changed to $new_hostname"
-else
-    echo "Hostname is already $new_hostname"
+    if [[ -f /etc/hosts ]]; then
+        sed -i "s/${current_hostname}/${new_hostname}/g" /etc/hosts || true
+    fi
 fi
 
-# Root password
-echo "Setting root password..."
-echo "root:atenorth" | chpasswd
-
-# Remove bzip2 if present
-yum remove -y bzip2 || true
-
-echo "Installing httpd..."
-yum install -y httpd
-
-echo "Starting and enabling httpd..."
-systemctl start httpd
-systemctl enable httpd
-
-
-CONF_FILE="/etc/httpd/conf/httpd.conf"
-BACKUP_FILE="/etc/httpd/conf/httpd.conf.bak"
-cp "$CONF_FILE" "$BACKUP_FILE"
-echo "Updating Listen directives from port 80 to 82 in all httpd configuration files..."
-grep -rl "Listen 80" /etc/httpd | xargs sed -i 's/Listen 80/Listen 82/g'
-
-echo "Restarting httpd service..."
-systemctl restart httpd
-
-if systemctl is-active --quiet httpd; then
-    echo "Port successfully changed to 82 and httpd restarted."
-else
-    echo "Warning: httpd failed to restart. Reverting to backup..."
-    cp "$BACKUP_FILE" "$CONF_FILE"
-    systemctl restart httpd
+# The Q12 NFS server is the workstation at the address specified in the HTML.
+# Add a local fallback only when the name does not already resolve.
+if ! getent hosts workstation.lab.example.com >/dev/null 2>&1; then
+    printf '%s\n' '172.25.250.9 workstation.lab.example.com workstation' >> /etc/hosts
 fi
 
+# Initial credentials and package state used by the exam.
+echo 'root:atenorth' | chpasswd
+dnf remove -y bzip2 || true
 
-echo "Creating files in /var/www/html..."
-mkdir -p /var/www/html
-printf "Welcome to RHCSA Examination\n" > /var/www/html/file1
-printf "Welcome to RHCSA Examination\n" > /var/www/html/file2
-printf "Welcome to RHCSA Examination\n" > /var/www/html/file3
-# set file1 to a non-httpd SELinux type (harmless if permissive)
+log 'Installing Apache HTTP server...'
+dnf install -y httpd
+
+# Set Listen 82 without undoing the intentional SELinux port-label problem.
+# Keep a one-time backup of every configuration file that is changed.
+while IFS= read -r -d '' conf; do
+    cp -an "$conf" "$conf.exam-original"
+    sed -ri 's/^[[:space:]]*Listen[[:space:]]+80([[:space:]]*)$/Listen 82\1/' "$conf"
+done < <(grep -RIlZ --include='*.conf' -E '^[[:space:]]*Listen[[:space:]]+80([[:space:]]|$)' /etc/httpd 2>/dev/null || true)
+
+if ! grep -RqsE '^[[:space:]]*Listen[[:space:]]+82([[:space:]]|$)' /etc/httpd; then
+    # Handle a rerun where the config is already at 82, or a vendor config
+    # layout where the active Listen directive lives outside a *.conf file.
+    if grep -qsE '^[[:space:]]*Listen[[:space:]]+80([[:space:]]|$)' /etc/httpd/conf/httpd.conf; then
+        cp -an /etc/httpd/conf/httpd.conf /etc/httpd/conf/httpd.conf.exam-original
+        sed -ri 's/^[[:space:]]*Listen[[:space:]]+80([[:space:]]*)$/Listen 82\1/' /etc/httpd/conf/httpd.conf
+    else
+        printf '\nListen 82\n' >> /etc/httpd/conf/httpd.conf
+    fi
+fi
+
+if httpd -t; then
+    systemctl enable httpd
+    # The service may fail to bind to port 82 until the candidate fixes its
+    # SELinux port type in Q04. Keep Listen 82 in place either way.
+    systemctl restart httpd || log 'httpd is not yet running; this is the intended Q04 starting condition.'
+else
+    die 'Apache configuration is syntactically invalid; inspect /etc/httpd.'
+fi
+
+log 'Creating exam web content...'
+install -d -m 0755 /var/www/html
+for file in file1 file2 file3; do
+    printf 'Welcome to RHCSA Examination\n' > "/var/www/html/$file"
+done
+# Deliberate Q04 starting fault: the candidate must restore the correct type.
 chcon -t user_home_t /var/www/html/file1 || true
 
-echo "Creating specified users..."
+# Allow NFS-backed home directories under SELinux. The candidate still
+# configures the autofs maps and service as required by Q12.
+if command -v setsebool >/dev/null 2>&1 && getsebool use_nfs_home_dirs >/dev/null 2>&1; then
+    setsebool -P use_nfs_home_dirs on
+fi
+
+log 'Creating exam users...'
 for username in remoteuser2 aslan simone alex; do
-    id "$username" &>/dev/null || useradd "$username"
+    if ! id "$username" >/dev/null 2>&1; then
+        useradd "$username"
+    fi
     echo "$username:atenorth" | chpasswd
 done
-echo "Users created."
 
-yum install -y git
-
-REPO_URL="https://github.com/codexchangee/rhel-manpages.git"
-TMP_DIR="/tmp/rhel-manpages"
-
-echo "Checking if manpage repo is public..."
-if git ls-remote "$REPO_URL" &>/dev/null; then
-    echo "Repo is public. Installing man pages..."
+log 'Installing optional man-page build dependencies...'
+dnf install -y git || true
+REPO_URL='https://github.com/codexchangee/rhel-manpages.git'
+TMP_DIR='/tmp/rhel-manpages'
+if command -v git >/dev/null 2>&1 && git ls-remote "$REPO_URL" >/dev/null 2>&1; then
     rm -rf "$TMP_DIR"
-    git clone --depth 1 "$REPO_URL" "$TMP_DIR"
-    if [ -d "$TMP_DIR/man1" ]; then
-        cp -f "$TMP_DIR"/man1/*.1 /usr/share/man/man1/
-        mandb || true
+    if git clone --depth 1 "$REPO_URL" "$TMP_DIR"; then
+        if [[ -d "$TMP_DIR/man1" ]]; then
+            install -d /usr/share/man/man1
+            find "$TMP_DIR/man1" -maxdepth 1 -type f -name '*.1' -exec cp -f {} /usr/share/man/man1/ \;
+            mandb || true
+        fi
     else
-        echo "man1 directory not found in repo, skipping man page install."
+        log 'Man-page repository clone failed; continuing with the local ex200 command.'
     fi
-    # Create /usr/sbin/ex200 script (as requested)
-    cat >/usr/sbin/ex200 <<'EOF'
-#!/bin/bash
-if [ -f ~/.ex200/ex200.conf ]; then
-        cat ~/.ex200/ex200.conf
 else
-        echo "There Is No Message For You Dude"
-fi
-EOF
-    chmod +x /usr/sbin/ex200
-
+    log 'Man-page repository is unavailable; continuing with the local ex200 command.'
 fi
 
-
-echo "Checking if GUI is installed..."
-if ! rpm -qa | grep -q "gnome-session"; then
-    echo "GUI not found. Installing Server with GUI..."
-    dnf group install -y "Server with GUI" --nobest || yum group install -y "Server with GUI" --nobest || true
+# Ensure the base executable exists even when the optional GitHub repository
+# cannot be reached. Q14 still requires the candidate to configure aslan's
+# login-time invocation; that part is deliberately not preconfigured.
+cat > /usr/sbin/ex200 <<'EX200'
+#!/usr/bin/env bash
+set -u
+current_user=$(id -un)
+user_home=$(getent passwd "$current_user" | cut -d: -f6)
+message_file="${user_home:-${HOME:-/root}}/.ex200/ex200.conf"
+if [[ -r "$message_file" ]]; then
+    cat "$message_file"
 else
-    echo "GUI is already installed."
+    printf '%s\n' 'There Is No Message For You Dude'
 fi
+EX200
+chmod 0755 /usr/sbin/ex200
 
-echo "Installing GUI packages..."
+log 'Checking GUI installation...'
+if ! rpm -q gnome-session >/dev/null 2>&1; then
+    dnf group install -y 'Server with GUI' --nobest || log 'GUI group installation was not completed; check repository availability.'
+fi
+dnf install -y gdm xorg-x11-xinit || log 'Some optional GUI packages could not be installed.'
+systemctl enable gdm || true
 
-dnf groupinstall -y "Server with GUI" || true
-
-dnf install -y gdm xorg-x11-xinit || true
-
-systemctl enable gdm --now || true
-
-echo "Configuring network to automatic (DHCP)..."
+log 'Returning network connections to DHCP for Q02...'
 if command -v nmcli >/dev/null 2>&1; then
-    nmcli -t -f NAME,TYPE connection show \
-      | awk -F: '/:(ethernet|wifi|bridge|bond|vlan)$/{print $1}' \
-      | while read -r conn; do
-            [ -n "$conn" ] || continue
-            nmcli connection modify "$conn" ipv4.method auto ipv4.addresses "" ipv4.gateway "" ipv4.dns "" || true
-            nmcli connection modify "$conn" ipv6.method auto || true
-            nmcli connection modify "$conn" connection.autoconnect yes || true
-            nmcli connection up "$conn" || true
-        done
-else
-    for ifcfg in /etc/sysconfig/network-scripts/ifcfg-*; do
-        [ -f "$ifcfg" ] || continue
-        sed -i -e 's/^BOOTPROTO=.*/BOOTPROTO=dhcp/' \
-               -e 's/^ONBOOT=.*/ONBOOT=yes/' \
-               -e '/^IPADDR/d;/^PREFIX/d;/^NETMASK/d;/^GATEWAY/d;/^DNS.*/d' "$ifcfg"
-    done
-    systemctl try-restart NetworkManager.service || systemctl try-restart network.service || true
+    while IFS=: read -r conn type; do
+        [[ -n "${conn:-}" ]] || continue
+        case "$type" in
+            ethernet|wifi|bridge|bond|vlan)
+                nmcli connection modify "$conn" ipv4.method auto ipv4.addresses '' ipv4.gateway '' ipv4.dns '' || true
+                nmcli connection modify "$conn" ipv6.method auto || true
+                nmcli connection modify "$conn" connection.autoconnect yes || true
+                # Applying DHCP can briefly interrupt the SSH session. The
+                # caller should reconnect using the reserved node1 address.
+                nmcli connection up "$conn" || log "Could not immediately reactivate NetworkManager profile '$conn'."
+                ;;
+        esac
+    done < <(nmcli -t -f NAME,TYPE connection show 2>/dev/null || true)
 fi
 
-echo "Script completed successfully."
-history -c || true
-rm -- "$0" || true
-echo "Rebooting the system..."
-reboot
+log 'servera provisioning completed. No automatic reboot or self-deletion was performed.'
